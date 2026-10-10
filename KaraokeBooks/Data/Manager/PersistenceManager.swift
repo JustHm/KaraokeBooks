@@ -119,7 +119,14 @@ final class PersistenceManager: ReactiveCompatible {
             let songs = try context.fetch(request)
             guard !songs.isEmpty else { return false }
             songs.forEach(context.delete)
-            try context.save()
+            do {
+                try context.save()
+            } catch {
+                // Every manager write is saved immediately; restore the failed deletion
+                // before notifying observers or allowing another operation to save it.
+                context.rollback()
+                throw error
+            }
             event.onNext(.deleted(true))
             return true
         } catch {

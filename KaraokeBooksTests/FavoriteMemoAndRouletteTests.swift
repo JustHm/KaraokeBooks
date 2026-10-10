@@ -7,6 +7,7 @@
 
 import XCTest
 import CoreData
+import RxSwift
 @testable import KaraokeBooks
 
 final class FavoriteMemoAndRouletteTests: XCTestCase {
@@ -194,6 +195,93 @@ final class FavoriteMemoAndRouletteTests: XCTestCase {
         try persistence.addFavoriteSong(song: favorite)
         XCTAssertEqual(try persistence.fetchByBrand(brand: "TJ").count, 1)
         XCTAssertEqual(try persistence.memo(songID: favorite.id), "메모 유지")
+    }
+
+    func testFailedSingleDeleteRestoresSongAndMemoBeforeLaterSave() throws {
+        let store = try failingSaveContainer()
+        let persistence = PersistenceManager(container: store)
+        let first = song(number: "1")
+        try persistence.addFavoriteSong(song: first)
+        try persistence.saveMemo("원래 메모", songID: first.id)
+        let bag = DisposeBag()
+        var deletionEvents: [Bool] = []
+        persistence.event.subscribe(onNext: {
+            if case let .deleted(success) = $0 { deletionEvents.append(success) }
+        }).disposed(by: bag)
+        store.controlledContext.failOnSave = 3
+        XCTAssertThrowsError(try persistence.deleteSong(id: first.id))
+        XCTAssertEqual(deletionEvents, [false])
+        XCTAssertTrue(try persistence.isExist(songID: first.id))
+        XCTAssertEqual(try persistence.memo(songID: first.id), "원래 메모")
+        XCTAssertTrue(persistence.context.deletedObjects.isEmpty)
+        XCTAssertFalse(persistence.context.hasChanges)
+
+        let second = song(number: "2")
+        try persistence.addFavoriteSong(song: second)
+        let persistedContext = NSManagedObjectContext(concurrencyType: .mainQueueConcurrencyType)
+        persistedContext.persistentStoreCoordinator = store.persistentStoreCoordinator
+        let request = NSFetchRequest<NSManagedObject>(entityName: "FavoriteSong")
+        request.predicate = NSPredicate(format: "id == %@", first.id)
+        let records = try persistedContext.fetch(request)
+        XCTAssertEqual(records.count, 1)
+        XCTAssertEqual(records.first?.value(forKey: "memo") as? String, "원래 메모")
+        XCTAssertTrue(try persistence.deleteSong(id: first.id))
+        XCTAssertFalse(try persistence.isExist(songID: first.id))
+        XCTAssertNil(try persistence.memo(songID: first.id))
+        XCTAssertTrue(try persistence.isExist(songID: second.id))
+    }
+
+    func testFailedBatchDeleteRestoresEverySongAndLaterMemoSaveKeepsThem() throws {
+        let store = try failingSaveContainer()
+        let persistence = PersistenceManager(container: store)
+        let songs = [song(number: "1"), song(number: "2"), song(number: "3")]
+        for song in songs { try persistence.addFavoriteSong(song: song) }
+        store.controlledContext.failOnSave = 4
+        XCTAssertThrowsError(try persistence.deleteSongs(ids: [songs[0].id, songs[1].id]))
+        XCTAssertEqual(try persistence.fetchByBrand(brand: "TJ").count, 3)
+        XCTAssertFalse(persistence.context.hasChanges)
+        try persistence.saveMemo("다른 곡 메모", songID: songs[2].id)
+        XCTAssertTrue(try persistence.isExist(songID: songs[0].id))
+        XCTAssertTrue(try persistence.isExist(songID: songs[1].id))
+        XCTAssertTrue(try persistence.deleteSongs(ids: [songs[0].id, songs[1].id]))
+        XCTAssertEqual(try persistence.fetchByBrand(brand: "TJ").map { $0.id }, [songs[2].id])
+        XCTAssertEqual(try persistence.memo(songID: songs[2].id), "다른 곡 메모")
+    }
+
+    func testDetailKeepsFavoriteAndMemoAfterFailedRemovalAndCanRetry() throws {
+        let store = try failingSaveContainer()
+        let persistence = PersistenceManager(container: store)
+        let favorite = song(number: "1")
+        try persistence.addFavoriteSong(song: favorite)
+        try persistence.saveMemo("기존 메모", songID: favorite.id)
+        let reactor = SongDetailReactor(song: favorite, persistence: persistence)
+        let bag = DisposeBag()
+        reactor.state.subscribe().disposed(by: bag)
+        reactor.action.onNext(.viewDidLoad)
+        store.controlledContext.failOnSave = 3
+        reactor.action.onNext(.starTapped)
+        XCTAssertTrue(reactor.currentState.isStar)
+        XCTAssertEqual(reactor.currentState.memo, "기존 메모")
+        XCTAssertNotNil(reactor.currentState.errorMessage)
+        reactor.action.onNext(.saveMemo("수정한 메모"))
+        XCTAssertEqual(try persistence.memo(songID: favorite.id), "수정한 메모")
+        reactor.action.onNext(.starTapped)
+        XCTAssertFalse(reactor.currentState.isStar)
+        XCTAssertNil(reactor.currentState.memo)
+        XCTAssertFalse(try persistence.isExist(songID: favorite.id))
+    }
+
+    private func failingSaveContainer() throws -> FailingSaveContainer {
+        let store = FailingSaveContainer(name: "SongModel", managedObjectModel: try currentModel())
+        let description = NSPersistentStoreDescription()
+        description.type = NSInMemoryStoreType
+        description.shouldAddStoreAsynchronously = false
+        store.persistentStoreDescriptions = [description]
+        var failure: Error?
+        store.loadPersistentStores { _, error in failure = error }
+        if let failure { throw failure }
+        store.controlledContext.persistentStoreCoordinator = store.persistentStoreCoordinator
+        return store
     }
 
     private func isolatedDefaults() -> UserDefaults {
