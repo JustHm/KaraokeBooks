@@ -23,24 +23,10 @@ class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
     
     func migrationToCoreData() {
-        //데이터 이전 작업 UserDefaults -> CoreData
-        var songs: [Song] = []
-        if let data = UserDefaults.standard.data(forKey: UserDefaultsManager.Key.tjFavorite.rawValue) {
-            songs.append(contentsOf: (try? PropertyListDecoder().decode([Song].self, from: data)) ?? [])
-        }
-        if let data = UserDefaults.standard.data(forKey: UserDefaultsManager.Key.kyFavorite.rawValue) {
-            songs.append(contentsOf: (try? PropertyListDecoder().decode([Song].self, from: data)) ?? [])
-        }
         do {
-            for song in songs {
-                if try !PersistenceManager.shared.isExist(songID: song.id) {
-                    let result = try PersistenceManager.shared.addFavoriteSong(song: song)
-                    if !result {
-                        print("Failed Migration: \(song.id), \(song.title)")
-                    }
-                }
-            }
-        } catch { print("Migration Error: \(error.localizedDescription)")}
+            try UserDefaultsManager().migrateFavoritesIfNeeded(to: .shared)
+        } catch {
+            print("Migration Error: \(error.localizedDescription)")
+        }
     }
 }
-

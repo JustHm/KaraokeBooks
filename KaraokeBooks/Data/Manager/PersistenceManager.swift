@@ -62,6 +62,7 @@ final class PersistenceManager: ReactiveCompatible {
 
     @discardableResult
     func addFavoriteSong(song: Song) throws -> Bool {
+        guard try !isExist(songID: song.id) else { return true }
         let entity = NSEntityDescription.entity(forEntityName: "FavoriteSong", in: self.context)
         if let entity {
             let managedObject = NSManagedObject(entity: entity, insertInto: self.context)
@@ -79,6 +80,8 @@ final class PersistenceManager: ReactiveCompatible {
                 return true
             }
             catch {
+                // Do not leave a failed insert visible to the next migration attempt.
+                self.context.delete(managedObject)
                 event.onNext(.deleted(false))
                 throw PersistenceError.addError
             }
@@ -102,19 +105,7 @@ final class PersistenceManager: ReactiveCompatible {
     
     @discardableResult
     func deleteSong(id: String) throws -> Bool {
-        let data = getCurrentObject(songID: id)
-        guard !data.isEmpty else { return false }
-        
-        let object = data[0] as NSManagedObject
-        self.context.delete(object)
-        do {
-            try self.context.save()
-            event.onNext(.deleted(true))
-            return true
-        } catch {
-            event.onNext(.deleted(false))
-            throw PersistenceError.fetchError
-        }
+        try deleteSongs(ids: [id])
     }
 
     @discardableResult
@@ -147,20 +138,6 @@ final class PersistenceManager: ReactiveCompatible {
             return true
         } catch {
             throw PersistenceError.fetchError
-        }
-    }
-}
-
-extension PersistenceManager {
-    private func getCurrentObject(songID id: String) -> [FavoriteSong] {
-        let context = persistentContainer.viewContext
-        let request: NSFetchRequest<FavoriteSong> = FavoriteSong.fetchRequest()
-        request.predicate = NSPredicate(format: "id == %@", id)
-        do {
-            let song = try context.fetch(request)
-            return song
-        } catch {
-            return []
         }
     }
 }

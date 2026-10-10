@@ -85,6 +85,141 @@ final class FavoriteMemoAndRouletteTests: XCTestCase {
         try close(reopened)
     }
 
+    func testLegacyImportDoesNotRestoreDeletedSongAfterStoreReopens() throws {
+        let defaults = isolatedDefaults()
+        let manager = UserDefaultsManager()
+        let first = song(number: "1")
+        let second = Song(brand: .kumyoung, no: "2", title: "KY", singer: "가수",
+                          composer: "작곡", lyricist: "작사", release: "")
+        let tjData = try PropertyListEncoder().encode([first])
+        let kyData = try PropertyListEncoder().encode([second])
+        defaults.set(tjData, forKey: UserDefaultsManager.Key.tjFavorite.rawValue)
+        defaults.set(kyData, forKey: UserDefaultsManager.Key.kyFavorite.rawValue)
+        let model = try currentModel()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("favorites.sqlite")
+        let store = try container(model: model, url: url)
+        let persistence = PersistenceManager(container: store)
+        try persistence.addFavoriteSong(song: first)
+        try persistence.saveMemo("기존 메모", songID: first.id)
+        try manager.migrateFavoritesIfNeeded(to: persistence, defaults: defaults)
+        XCTAssertEqual(try persistence.fetchByBrand(brand: "TJ").count, 1)
+        XCTAssertEqual(try persistence.memo(songID: first.id), "기존 메모")
+        XCTAssertTrue(defaults.bool(forKey: UserDefaultsManager.Key.favoriteMigrationCompleted.rawValue))
+        try persistence.deleteSong(id: first.id)
+        try close(store)
+        let reopened = try container(model: model, url: url)
+        let restored = PersistenceManager(container: reopened)
+        try manager.migrateFavoritesIfNeeded(to: restored, defaults: defaults)
+        XCTAssertFalse(try restored.isExist(songID: first.id))
+        XCTAssertTrue(try restored.isExist(songID: second.id))
+        XCTAssertEqual(defaults.data(forKey: UserDefaultsManager.Key.tjFavorite.rawValue), tjData)
+        XCTAssertEqual(defaults.data(forKey: UserDefaultsManager.Key.kyFavorite.rawValue), kyData)
+        try close(reopened)
+    }
+
+    func testCorruptLegacyDataDoesNotMarkImportCompleteAndCanRetry() throws {
+        let defaults = isolatedDefaults()
+        let persistence = try memoryPersistence()
+        let first = song(number: "1")
+        defaults.set(try PropertyListEncoder().encode([first]), forKey: UserDefaultsManager.Key.tjFavorite.rawValue)
+        defaults.set(Data("invalid".utf8), forKey: UserDefaultsManager.Key.kyFavorite.rawValue)
+        XCTAssertThrowsError(try UserDefaultsManager().migrateFavoritesIfNeeded(to: persistence, defaults: defaults))
+        XCTAssertFalse(defaults.bool(forKey: UserDefaultsManager.Key.favoriteMigrationCompleted.rawValue))
+        XCTAssertFalse(try persistence.isExist(songID: first.id))
+        defaults.set(try PropertyListEncoder().encode([Song]()), forKey: UserDefaultsManager.Key.kyFavorite.rawValue)
+        try UserDefaultsManager().migrateFavoritesIfNeeded(to: persistence, defaults: defaults)
+        XCTAssertTrue(try persistence.isExist(songID: first.id))
+        XCTAssertTrue(defaults.bool(forKey: UserDefaultsManager.Key.favoriteMigrationCompleted.rawValue))
+    }
+
+    func testPartialLegacyImportRetriesFailedSaveWithoutDuplicatingSavedSongs() throws {
+        let defaults = isolatedDefaults()
+        let store = FailingSaveContainer(name: "SongModel", managedObjectModel: try currentModel())
+        let description = NSPersistentStoreDescription()
+        description.type = NSInMemoryStoreType
+        description.shouldAddStoreAsynchronously = false
+        store.persistentStoreDescriptions = [description]
+        var failure: Error?
+        store.loadPersistentStores { _, error in failure = error }
+        if let failure { throw failure }
+        store.controlledContext.persistentStoreCoordinator = store.persistentStoreCoordinator
+        store.controlledContext.failOnSave = 2
+        let persistence = PersistenceManager(container: store)
+        let songs = [song(number: "1"), song(number: "2")]
+        defaults.set(try PropertyListEncoder().encode(songs), forKey: UserDefaultsManager.Key.tjFavorite.rawValue)
+        XCTAssertThrowsError(try UserDefaultsManager().migrateFavoritesIfNeeded(to: persistence, defaults: defaults))
+        XCTAssertFalse(defaults.bool(forKey: UserDefaultsManager.Key.favoriteMigrationCompleted.rawValue))
+        XCTAssertTrue(try persistence.isExist(songID: songs[0].id))
+        XCTAssertFalse(try persistence.isExist(songID: songs[1].id))
+        store.controlledContext.failOnSave = nil
+        try UserDefaultsManager().migrateFavoritesIfNeeded(to: persistence, defaults: defaults)
+        XCTAssertTrue(defaults.bool(forKey: UserDefaultsManager.Key.favoriteMigrationCompleted.rawValue))
+        XCTAssertEqual(try persistence.fetchByBrand(brand: "TJ").count, 2)
+    }
+
+    func testSingleDeleteRemovesEveryDuplicateAndItsMemoOnlyForRequestedSong() throws {
+        let persistence = try memoryPersistence()
+        let first = song(number: "1")
+        let other = song(number: "2")
+        let otherBrand = Song(brand: .dam, no: "1", title: "DAM", singer: "가수",
+                              composer: "작곡", lyricist: "작사", release: "")
+        for _ in 0..<2 {
+            let record = NSEntityDescription.insertNewObject(forEntityName: "FavoriteSong", into: persistence.context)
+            for (key, value) in ["id": first.id, "brand": "TJ", "number": first.no,
+                                 "title": first.title, "singer": first.singer,
+                                 "composer": first.composer, "lyricist": first.lyricist, "memo": "중복 메모"] {
+                record.setValue(value, forKey: key)
+            }
+        }
+        try persistence.context.save()
+        try persistence.addFavoriteSong(song: other)
+        try persistence.addFavoriteSong(song: otherBrand)
+        XCTAssertEqual(try persistence.fetchByBrand(brand: "TJ").count, 3)
+        XCTAssertTrue(try persistence.deleteSong(id: first.id))
+        XCTAssertFalse(try persistence.isExist(songID: first.id))
+        XCTAssertNil(try persistence.memo(songID: first.id))
+        XCTAssertEqual(try persistence.fetchByBrand(brand: "TJ").count, 1)
+        XCTAssertTrue(try persistence.isExist(songID: otherBrand.id))
+        XCTAssertFalse(try persistence.deleteSong(id: first.id))
+    }
+
+    func testRepeatedFavoriteAddKeepsSingleRecordAndExistingMemo() throws {
+        let persistence = try memoryPersistence()
+        let favorite = song(number: "1")
+        try persistence.addFavoriteSong(song: favorite)
+        try persistence.saveMemo("메모 유지", songID: favorite.id)
+        try persistence.addFavoriteSong(song: favorite)
+        XCTAssertEqual(try persistence.fetchByBrand(brand: "TJ").count, 1)
+        XCTAssertEqual(try persistence.memo(songID: favorite.id), "메모 유지")
+    }
+
+    private func isolatedDefaults() -> UserDefaults {
+        let name = "KaraokeBooksTests.legacyImport." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: name)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: name) }
+        return defaults
+    }
+
+    private func currentModel() throws -> NSManagedObjectModel {
+        let url = try XCTUnwrap(Bundle(for: PersistenceManager.self).url(forResource: "SongModel", withExtension: "momd"))
+        return try XCTUnwrap(NSManagedObjectModel(contentsOf: url))
+    }
+
+    private func memoryPersistence() throws -> PersistenceManager {
+        let store = NSPersistentContainer(name: "SongModel", managedObjectModel: try currentModel())
+        let description = NSPersistentStoreDescription()
+        description.type = NSInMemoryStoreType
+        description.shouldAddStoreAsynchronously = false
+        store.persistentStoreDescriptions = [description]
+        var failure: Error?
+        store.loadPersistentStores { _, error in failure = error }
+        if let failure { throw failure }
+        return PersistenceManager(container: store)
+    }
+
     private func container(model: NSManagedObjectModel, url: URL) throws -> NSPersistentContainer {
         let container = NSPersistentContainer(name: "SongModel", managedObjectModel: model)
         let description = NSPersistentStoreDescription(url: url)
@@ -107,5 +242,23 @@ final class FavoriteMemoAndRouletteTests: XCTestCase {
 
     private func song(number: String) -> Song {
         Song(brand: .tj, no: number, title: "테스트 곡", singer: "가수", composer: "작곡", lyricist: "작사", release: "")
+    }
+}
+
+private final class FailingSaveContainer: NSPersistentContainer {
+    let controlledContext = FailingSaveContext(concurrencyType: .mainQueueConcurrencyType)
+    override var viewContext: NSManagedObjectContext { controlledContext }
+}
+
+private final class FailingSaveContext: NSManagedObjectContext {
+    var failOnSave: Int?
+    private var saveCount = 0
+
+    override func save() throws {
+        saveCount += 1
+        if saveCount == failOnSave {
+            throw NSError(domain: "KaraokeBooksTests", code: 1)
+        }
+        try super.save()
     }
 }

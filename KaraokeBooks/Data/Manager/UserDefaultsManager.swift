@@ -7,14 +7,31 @@
 
 import Foundation
 
-// MARK: 더이상 사용하지 않음
+// Legacy favourites are retained as a backup after their one-time import.
 struct UserDefaultsManager {
     enum Key: String {
         case kyFavorite
         case tjFavorite
         case damFavorite
         case joysoundFavorite
+        case favoriteMigrationCompleted = "favoriteMigration.userDefaultsToCoreData.v1.completed"
     }
+    func migrateFavoritesIfNeeded(to persistence: PersistenceManager,
+                                  defaults: UserDefaults = .standard) throws {
+        guard !defaults.bool(forKey: Key.favoriteMigrationCompleted.rawValue) else { return }
+
+        // Decode every source before writing. A corrupt source must remain retryable.
+        let songs = try [Key.tjFavorite, .kyFavorite].flatMap { key -> [Song] in
+            guard let data = defaults.data(forKey: key.rawValue) else { return [] }
+            return try PropertyListDecoder().decode([Song].self, from: data)
+        }
+        for song in songs {
+            try persistence.addFavoriteSong(song: song)
+        }
+        // Keep the legacy data untouched; only mark completion after all saves succeed.
+        defaults.set(true, forKey: Key.favoriteMigrationCompleted.rawValue)
+    }
+
     func getFavoriteSong(brand: BrandType) -> [Song] {
         let key = getKeytoBrand(brand: brand)
         guard let data = UserDefaults.standard.data(forKey: key.rawValue) else { return [] }
