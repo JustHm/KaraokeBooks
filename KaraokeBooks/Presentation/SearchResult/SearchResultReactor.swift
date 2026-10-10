@@ -29,9 +29,9 @@ final class SearchResultReactor: Reactor {
         case changeSearchType(SearchType)
         case changeQuery(String?)
         case songDetail(Song?)
-        case searchSongs([Song], reload: Bool)
-        case alertError(NetworkError?)
-        case LoadState(Bool)
+        case startSearch(UUID, String)
+        case searchSongs(UUID, [Song], reload: Bool)
+        case searchFailed(UUID, String)
         case clear
     }
     struct State {
@@ -47,29 +47,27 @@ final class SearchResultReactor: Reactor {
         var searchType: SearchType = .title
         var currentPage: Int = 0
         var currentRow: Int = 0
+        // Only the latest submitted search may change results, errors or loading state.
+        var searchRequestID: UUID?
     }
     
     func mutate(action: Action) -> Observable<Mutation> {
         switch action {
         case let .search(query):
-            guard let query, !query.isEmpty else {
-                return .just(.alertError(nil))
-            }
-            let brand = currentState.brandType
-            let searchType = currentState.searchType
-            return .concat([
-                .just(.changeQuery(query)),
-                .just(.LoadState(true)),
-                searchSongsByQuery(brand: brand, type: searchType, query: query, page: 0, reload: true)
-                ])
+            guard let query, !query.isEmpty else { return .just(.clear) }
+            let requestID = UUID()
+            return .concat(
+                .just(.startSearch(requestID, query)),
+                searchSongsByQuery(brand: currentState.brandType, type: currentState.searchType,
+                                   query: query, requestID: requestID, reload: true)
+            )
         case let .currentRow(indexPath):
             guard let query = currentState.searchQuery,
-                  indexPath.row > currentState.songs.count - 2
-            else { return .just(.alertError(nil)) }
-            let brand = currentState.brandType
-            let searchType = currentState.searchType
-            let page = currentState.currentPage
-            return searchSongsByQuery(brand: brand, type: searchType, query: query, page: page, reload: false)
+                  let requestID = currentState.searchRequestID,
+                  !currentState.isLoading,
+                  indexPath.row > currentState.songs.count - 2 else { return .empty() }
+            return searchSongsByQuery(brand: currentState.brandType, type: currentState.searchType,
+                                      query: query, requestID: requestID, reload: false)
         case let .brandType(brand):
             return .just(.changeBrand(brand))
         case let .searchType(type):
@@ -88,24 +86,29 @@ final class SearchResultReactor: Reactor {
     func reduce(state: State, mutation: Mutation) -> State {
         var state = state
         switch mutation {
-        case let .LoadState(isLoading):
-            state.isLoading = isLoading
-            if isLoading {
-                state.hasCompletedSearch = false
-                state.errorDescription = nil
-            }
+        case let .startSearch(requestID, query):
+            state.searchRequestID = requestID
+            state.searchQuery = query
+            state.currentPage = 0
+            state.isLoading = true
+            state.hasCompletedSearch = false
+            state.errorDescription = nil
+            state.songs = []
+            state.isEmpty = true
         case let .changeQuery(query):
             state.searchQuery = query
             state.currentPage = 0
+            if query == nil { resetSearchResults(&state) }
         case let .changeBrand(brand):
             state.brandType = brand
-            state.currentPage = 0
+            resetSearchResults(&state)
         case let .changeSearchType(type):
             state.searchType = type
-            state.currentPage = 0
+            resetSearchResults(&state)
         case let .songDetail(song):
             state.selectedSong = song
-        case let .searchSongs(songs, reload):
+        case let .searchSongs(requestID, songs, reload):
+            guard state.searchRequestID == requestID else { return state }
             if reload { state.songs = songs }
             else { state.songs += songs }
             state.isLoading = false
@@ -115,13 +118,11 @@ final class SearchResultReactor: Reactor {
             state.errorDescription = nil
         case .clear:
             state.searchQuery = nil
-        case let .alertError(error):
+            resetSearchResults(&state)
+        case let .searchFailed(requestID, message):
+            guard state.searchRequestID == requestID else { return state }
             state.isLoading = false
-            guard let error else {
-                state.errorDescription = nil
-                break
-            }
-            state.errorDescription = error.localizedDescription
+            state.errorDescription = message
         }
         return state
     }
@@ -129,40 +130,25 @@ final class SearchResultReactor: Reactor {
         return SongDetailReactor(song: song)
     }
     
+    private func resetSearchResults(_ state: inout State) {
+        state.searchRequestID = nil
+        state.songs = []
+        state.isEmpty = true
+        state.hasCompletedSearch = false
+        state.isLoading = false
+        state.errorDescription = nil
+        state.currentPage = 0
+    }
+
     private func searchSongsByQuery(brand: BrandType,
                                     type: SearchType,
                                     query: String,
-                                    page: Int,
+                                    requestID: UUID,
                                     reload: Bool
     ) -> Observable<Mutation> {
-        return service.searchSongsRequest(brand: brand, query: query, searchType: type)
+        service.searchSongsRequest(brand: brand, query: query, searchType: type)
             .asObservable()
-            .materialize()
-            .flatMap { event -> Observable<Mutation> in
-                switch event {
-                case .completed:
-                    return .just(.alertError(nil))
-                case let .error(error):
-                    return .from([
-                        .LoadState(false),
-                        .alertError(error as? NetworkError)
-                    ])
-                case let .next(songs):
-                    return .just(.searchSongs(songs, reload: reload))
-                }
-            }
-//        return service.rx.searchReqeust(brand: brand, searchType: type, query: query, page: page)
-//            .asObservable()
-//            .materialize()
-//            .map { event -> Mutation in
-//                switch event {
-//                case .completed:
-//                    return .alertError(nil)
-//                case let .error(error):
-//                    return .alertError(error as? NetworkError)
-//                case let .next(songs):
-//                    return .searchSongs(songs, reload: reload)
-//                }
-//            }
+            .map { .searchSongs(requestID, $0, reload: reload) }
+            .catch { .just(.searchFailed(requestID, $0.localizedDescription)) }
     }
 }

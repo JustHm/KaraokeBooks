@@ -164,6 +164,94 @@ final class ReactorTests: XCTestCase {
         XCTAssertFalse(state.page(for: .kumyoung).isLoading)
     }
 
+    func testSearchKeepsNewBrandResultsWhenOldResponseArrivesLast() {
+        let service = ControlledSearchService()
+        let reactor = SearchResultReactor(service: service)
+        reactor.state.subscribe().disposed(by: disposeBag)
+        reactor.action.onNext(.search("Lemon"))
+        reactor.action.onNext(.brandType(.dam))
+        reactor.action.onNext(.search("Lemon"))
+        let song = Song(brand: .dam, no: "1234-56", title: "Lemon", singer: "s",
+                        composer: "c", lyricist: "l", release: "")
+        service.succeed(1, songs: [song])
+        service.succeed(0, songs: makeSongs(count: 1))
+        XCTAssertEqual(reactor.currentState.brandType, .dam)
+        XCTAssertEqual(reactor.currentState.songs, [song])
+        XCTAssertFalse(reactor.currentState.isLoading)
+        XCTAssertNil(reactor.currentState.errorDescription)
+    }
+
+    func testOldSearchFailureDoesNotStopNewSearchLoading() {
+        let service = ControlledSearchService()
+        let reactor = SearchResultReactor(service: service)
+        reactor.state.subscribe().disposed(by: disposeBag)
+        reactor.action.onNext(.search("old"))
+        reactor.action.onNext(.search("new"))
+        service.fail(0)
+        XCTAssertTrue(reactor.currentState.isLoading)
+        XCTAssertNil(reactor.currentState.errorDescription)
+        let songs = makeSongs(count: 2)
+        service.succeed(1, songs: songs)
+        XCTAssertEqual(reactor.currentState.songs, songs)
+        XCTAssertEqual(reactor.currentState.searchQuery, "new")
+    }
+
+    func testOldSearchSuccessDoesNotClearLatestFailure() {
+        let service = ControlledSearchService()
+        let reactor = SearchResultReactor(service: service)
+        reactor.state.subscribe().disposed(by: disposeBag)
+        reactor.action.onNext(.search("same"))
+        reactor.action.onNext(.search("same"))
+        service.fail(1)
+        service.succeed(0, songs: makeSongs(count: 1))
+        XCTAssertTrue(reactor.currentState.songs.isEmpty)
+        XCTAssertEqual(reactor.currentState.errorDescription, NetworkError.internetUnavailable.localizedDescription)
+        XCTAssertFalse(reactor.currentState.isLoading)
+    }
+
+    func testChangedQueryKeepsLatestResultsAfterReverseResponses() {
+        let service = ControlledSearchService()
+        let reactor = SearchResultReactor(service: service)
+        reactor.state.subscribe().disposed(by: disposeBag)
+        reactor.action.onNext(.search("old"))
+        reactor.action.onNext(.search("new"))
+        let songs = makeSongs(count: 2)
+        service.succeed(1, songs: songs)
+        service.succeed(0, songs: makeSongs(count: 1))
+        XCTAssertEqual(reactor.currentState.songs, songs)
+        XCTAssertEqual(reactor.currentState.searchQuery, "new")
+    }
+
+    func testChangingScopeInvalidatesOldSearchAndClearsPreviousRows() {
+        let service = ControlledSearchService()
+        let reactor = SearchResultReactor(service: service)
+        reactor.state.subscribe().disposed(by: disposeBag)
+        reactor.action.onNext(.search("old"))
+        service.succeed(0, songs: makeSongs(count: 1))
+        reactor.action.onNext(.search("pending"))
+        reactor.action.onNext(.searchType(.singer))
+        service.succeed(1, songs: makeSongs(count: 2))
+        XCTAssertEqual(reactor.currentState.searchType, .singer)
+        XCTAssertTrue(reactor.currentState.songs.isEmpty)
+        XCTAssertFalse(reactor.currentState.hasCompletedSearch)
+        XCTAssertFalse(reactor.currentState.isLoading)
+    }
+
+    func testClearingSearchIgnoresPendingResponse() {
+        for action in [SearchResultReactor.Action.clear, .search(nil), .searchQuery(nil)] {
+            let service = ControlledSearchService()
+            let reactor = SearchResultReactor(service: service)
+            reactor.state.subscribe().disposed(by: disposeBag)
+            reactor.action.onNext(.search("pending"))
+            reactor.action.onNext(action)
+            service.succeed(0, songs: makeSongs(count: 1))
+            XCTAssertNil(reactor.currentState.searchQuery)
+            XCTAssertTrue(reactor.currentState.songs.isEmpty)
+            XCTAssertFalse(reactor.currentState.isLoading)
+            XCTAssertFalse(reactor.currentState.hasCompletedSearch)
+        }
+    }
+
     private func makeSongs(count: Int) -> [Song] {
         (0..<count).map { index in
             Song(
@@ -237,4 +325,19 @@ private final class ControlledRankCharts: RankChartProviding {
     func fail(_ brand: BrandType, _ date: RankDateType) {
         subjects[RankChartCacheKey(brand: brand, date: date)]?.onError(NetworkError.internetUnavailable)
     }
+}
+
+private final class ControlledSearchService: KaraokeSongSearching {
+    private var responses: [PublishSubject<[Song]>] = []
+
+    func rankSongsRequest(brand: BrandType, date: RankDateType) -> Single<[Song]> { .just([]) }
+
+    func searchSongsRequest(brand: BrandType, query: String, searchType: SearchType) -> Single<[Song]> {
+        let response = PublishSubject<[Song]>()
+        responses.append(response)
+        return response.take(1).asSingle()
+    }
+
+    func succeed(_ request: Int, songs: [Song]) { responses[request].onNext(songs) }
+    func fail(_ request: Int) { responses[request].onError(NetworkError.internetUnavailable) }
 }
