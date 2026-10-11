@@ -1275,7 +1275,6 @@
       }
     },
     "취소" : {
-      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {

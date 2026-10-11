@@ -83,6 +83,10 @@ struct SongDetailView: View {
                 .accessibilityIdentifier("songDetail.number")
             Spacer(minLength: 4)
             if isEditing {
+                Button("취소") { finishEditing() }
+                    .font(.subheadline)
+                    .frame(minHeight: 44)
+                    .accessibilityIdentifier("memo.cancel")
                 Button("저장") { onAction(.saveMemo(draft)) }
                     .font(.subheadline.weight(.semibold))
                     .frame(minHeight: 44)
