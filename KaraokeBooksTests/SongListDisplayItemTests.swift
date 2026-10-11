@@ -6,6 +6,7 @@
 //
 
 import XCTest
+import UIKit
 @testable import KaraokeBooks
 
 final class SongListDisplayItemTests: XCTestCase {
@@ -73,6 +74,68 @@ final class SongListDisplayItemTests: XCTestCase {
         XCTAssertEqual(songs.nativeAdSlotCount, 3)
         XCTAssertEqual(items.count, 53)
         XCTAssertEqual(items.compactMap(\.song), songs)
+    }
+
+    func testPageRestoresSelectionBySongIDAfterRowsMove() throws {
+        let songs = makeSongs(count: 3)
+        let (page, table) = try makePage(songs: Array(songs.prefix(2)))
+        select(row: 1, page: page, table: table)
+        page.render(SongListPageState(songs: [songs[2], songs[0], songs[1]], hasLoaded: true))
+        table.layoutIfNeeded()
+        XCTAssertEqual(table.indexPathsForSelectedRows, [IndexPath(row: 2, section: 0)])
+        XCTAssertEqual(page.selectedSongs.map(\.id), [songs[1].id])
+        page.tableView(table, didDeselectRowAt: IndexPath(row: 2, section: 0))
+        XCTAssertTrue(page.selectedSongs.isEmpty)
+    }
+
+    func testPageDropsRemovedSelectionAndNotifiesOwner() throws {
+        let songs = makeSongs(count: 2)
+        let (page, table) = try makePage(songs: songs)
+        select(row: 1, page: page, table: table)
+        var reportedSongs: [Song]?
+        page.onSelectionChanged = { reportedSongs = page.selectedSongs }
+        defer { page.onSelectionChanged = nil }
+        page.render(SongListPageState(songs: [songs[0]], hasLoaded: true))
+        table.layoutIfNeeded()
+        XCTAssertTrue((table.indexPathsForSelectedRows ?? []).isEmpty)
+        XCTAssertTrue(page.selectedSongs.isEmpty)
+        XCTAssertEqual(reportedSongs, [])
+        XCTAssertNil(page.tableView(table, willSelectRowAt: IndexPath(row: 1, section: 0)))
+        page.tableView(table, didSelectRowAt: IndexPath(row: 1, section: 0))
+        page.tableView(table, didDeselectRowAt: IndexPath(row: 1, section: 0))
+        XCTAssertTrue(page.selectedSongs.isEmpty)
+    }
+
+    func testPageKeepsSelectionAndUpdatedMemoAfterReload() throws {
+        var songs = makeSongs(count: 2)
+        let (page, table) = try makePage(songs: songs)
+        select(row: 1, page: page, table: table)
+        songs[1].memo = "수정한 메모"
+        page.render(SongListPageState(songs: songs, hasLoaded: true))
+        table.layoutIfNeeded()
+        XCTAssertEqual(table.indexPathsForSelectedRows, [IndexPath(row: 1, section: 0)])
+        XCTAssertEqual(page.selectedSongs, [songs[1]])
+        page.setTableEditing(false, animated: false)
+        page.clearSelection()
+        XCTAssertTrue(page.selectedSongs.isEmpty)
+        XCTAssertTrue((table.indexPathsForSelectedRows ?? []).isEmpty)
+    }
+
+    private func makePage(songs: [Song]) throws -> (BrandSongPageViewController, UITableView) {
+        let page = BrandSongPageViewController(brand: .tj, emptyMessage: nil)
+        page.loadViewIfNeeded()
+        page.view.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
+        page.render(SongListPageState(songs: songs, hasLoaded: true))
+        page.view.layoutIfNeeded()
+        let table = try XCTUnwrap(page.view.subviews.compactMap { $0 as? UITableView }.first)
+        page.setTableEditing(true, animated: false)
+        return (page, table)
+    }
+
+    private func select(row: Int, page: BrandSongPageViewController, table: UITableView) {
+        let index = IndexPath(row: row, section: 0)
+        table.selectRow(at: index, animated: false, scrollPosition: .none)
+        page.tableView(table, didSelectRowAt: index)
     }
 
     private func makeSongs(count: Int) -> [Song] {

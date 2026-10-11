@@ -104,8 +104,19 @@ final class BrandSongPageViewController: UIViewController, UITableViewDataSource
     private func updateItems() {
         let updated = state.songs.displayItems(nativeAdCount: ads.availableAdCount)
         guard items != updated else { return }
+        selectedSongIDs.formIntersection(Set(state.songs.map(\.id)))
+        tableView.indexPathsForSelectedRows?.forEach {
+            tableView.deselectRow(at: $0, animated: false)
+        }
         items = updated
         tableView.reloadData()
+        if tableView.isEditing {
+            for (row, item) in items.enumerated() {
+                guard let song = item.song, selectedSongIDs.contains(song.id) else { continue }
+                tableView.selectRow(at: IndexPath(row: row, section: 0), animated: false, scrollPosition: .none)
+            }
+        }
+        onSelectionChanged?()
     }
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { items.count }
@@ -145,11 +156,12 @@ final class BrandSongPageViewController: UIViewController, UITableViewDataSource
     }
 
     func tableView(_ tableView: UITableView, willSelectRowAt indexPath: IndexPath) -> IndexPath? {
-        items[indexPath.row].song == nil ? nil : indexPath
+        guard items.indices.contains(indexPath.row) else { return nil }
+        return items[indexPath.row].song == nil ? nil : indexPath
     }
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
-        guard let song = items[indexPath.row].song else { return }
+        guard items.indices.contains(indexPath.row), let song = items[indexPath.row].song else { return }
         if tableView.isEditing {
             selectedSongIDs.insert(song.id)
             onSelectionChanged?()
@@ -160,7 +172,8 @@ final class BrandSongPageViewController: UIViewController, UITableViewDataSource
     }
 
     func tableView(_ tableView: UITableView, didDeselectRowAt indexPath: IndexPath) {
-        guard tableView.isEditing, let song = items[indexPath.row].song else { return }
+        guard tableView.isEditing, items.indices.contains(indexPath.row),
+              let song = items[indexPath.row].song else { return }
         selectedSongIDs.remove(song.id)
         onSelectionChanged?()
     }
